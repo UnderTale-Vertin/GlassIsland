@@ -8,8 +8,13 @@ enum DiagLog {
     private static let url = FileManager.default
         .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("GlassIsland/diag.log")
+    /// Test traffic must never end up in the user's real audit log.
+    /// (`XCTestConfigurationFilePath` is not set under `swift test`; the
+    /// loaded XCTest class is.)
+    private static let isEnabled = NSClassFromString("XCTestCase") == nil
 
     static func log(_ message: String) {
+        guard isEnabled else { return }
         queue.async {
             let formatter = DateFormatter()
             formatter.dateFormat = "HH:mm:ss.SSS"

@@ -74,11 +74,14 @@ final class TaskStore: ObservableObject {
         let cfg = configProvider()
         configured = cfg.isConfigured
         guard cfg.isConfigured, !cfg.sourcePath.isEmpty else {
+            // A configured path that is gone (unmounted drive, renamed note)
+            // is an error worth showing; a never-configured app keeps its hint.
+            let missing = !cfg.sourcePath.isEmpty
             DispatchQueue.main.async {
                 self.sourceText = nil
                 self.tasks = []
-                self.statusText = "Note unavailable"
-                self.showNotice(Notice(text: "找不到任务收件箱。", isError: true, autoDismissAfter: nil))
+                self.statusText = missing ? "Note unavailable" : "No note selected"
+                self.showNotice(missing ? Notice(text: "找不到任务收件箱。", isError: true, autoDismissAfter: nil) : nil)
             }
             return
         }
@@ -248,10 +251,27 @@ final class TaskStore: ObservableObject {
             return
         }
         let cfg = configProvider()
+        if sourceIsFolder {
+            // A folder is not a note: open its vault, and say so when the
+            // folder is not inside any Obsidian vault.
+            guard ObsidianSupport.vaultPath(named: cfg.vault) != nil else {
+                showNotice(Notice(
+                    text: "该文件夹不在 Obsidian 笔记库中，无法在 Obsidian 中打开",
+                    isError: true, autoDismissAfter: 6
+                ))
+                return
+            }
+            do {
+                try OpenLink.openVault(vault: cfg.vault)
+            } catch {
+                showNotice(Notice(text: error.localizedDescription, isError: true, autoDismissAfter: nil))
+            }
+            return
+        }
         // The sample/standalone folder is not a registered Obsidian vault;
         // opening its URL would just make Obsidian complain — route straight
         // to the vault-rooted picker so switching takes one click.
-        if !sourceIsFolder, ObsidianSupport.vaultPath(named: cfg.vault) == nil {
+        if ObsidianSupport.vaultPath(named: cfg.vault) == nil {
             showNotice(Notice(
                 text: "当前是示例笔记，正在打开你的真实笔记库…",
                 isError: false, autoDismissAfter: 4

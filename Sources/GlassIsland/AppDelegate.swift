@@ -58,9 +58,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         store.onNeedRealNote = { [weak self] in self?.fallBackToVaultPanel() }
         setupStatusItem()
-        if config.isConfigured {
-            store.start()
-        }
+        // Also started when the configured path is missing right now: the
+        // panel then shows why, and the watcher reconnects once it is back.
+        store.start()
         // Never auto-prompt: an unconfigured app shows a hint in the panel
         // and in the capsule; picking a note stays user-initiated.
         if diagnosticMode == nil {
@@ -109,10 +109,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let onTop = NSMenuItem(title: "窗口置顶", action: #selector(menuToggleOnTop(_:)), keyEquivalent: "")
             onTop.state = config.pinnedOnTop ? .on : .off
             menu.addItem(onTop)
-        } else {
-            let pin = NSMenuItem(title: "固定展开（不随悬停收回）", action: #selector(menuTogglePin(_:)), keyEquivalent: "")
-            pin.state = (model?.pinned ?? false) ? .on : .off
-            menu.addItem(pin)
         }
         menu.addItem(.separator())
 
@@ -157,10 +153,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Lets the user pick the task source inside Obsidian: activate it, wait
-    /// for them to open the target note, then resolve it from the window
-    /// title plus Obsidian's vault registry.
+    /// Adopts the note currently open in Obsidian. Obsidian records it in the
+    /// vault's saved layout, so the usual case is one click and no permission
+    /// at all; only when nothing can be found does the user get the two-step
+    /// flow (activate Obsidian, open the note, then press 完成).
     private func startObsidianPick() {
+        if let note = ObsidianSupport.activeNote() {
+            model?.showOptions = false
+            applyObsidianSource(note, route: "workspace.json")
+            return
+        }
+        guard !ObsidianSupport.vaultEntries(from: ObsidianSupport.registryData() ?? Data()).isEmpty else {
+            store?.showNotice(noVaultNotice)
+            return
+        }
         guard ObsidianSupport.activateObsidian() else {
             store?.showNotice(TaskStore.Notice(
                 text: "未检测到 Obsidian，请先安装，或改用「选择任务笔记…」",
@@ -171,60 +177,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model?.pickingFromObsidian = true
         model?.showOptions = true
         store?.showNotice(TaskStore.Notice(
-            text: "在 Obsidian 中打开目标笔记，然后点「完成：采用 Obsidian 当前笔记」",
+            text: "在 Obsidian 中打开目标笔记，等它切过去，再点「完成：采用 Obsidian 当前笔记」",
             isError: false, autoDismissAfter: nil
         ))
     }
 
     private func finishObsidianPick() {
         model?.pickingFromObsidian = false
-        let (title, needsPermission) = ObsidianSupport.frontWindowTitle()
-        if needsPermission {
-            // No automation permission: fall back to a zero-permission file
-            // picker rooted at the user's last-open vault.
-            fallBackToVaultPanel()
+        if let note = ObsidianSupport.activeNote() {
+            applyObsidianSource(note, route: "workspace.json after activate")
             return
         }
-        guard let title, let source = ObsidianSupport.parseWindowTitle(title) else {
-            store?.showNotice(TaskStore.Notice(
-                text: "未检测到正在编辑的笔记，请先在 Obsidian 打开一篇笔记再试",
-                isError: true, autoDismissAfter: 8
-            ))
-            return
-        }
-        guard let resolved = ObsidianSupport.resolveNote(
-            noteName: source.noteName, vaultName: source.vaultName, vaults: ObsidianSupport.vaultPaths()
-        ) else {
-            store?.showNotice(TaskStore.Notice(
-                text: "在笔记库「\(source.vaultName)」中找不到「\(source.noteName)」，请确认已保存该笔记",
-                isError: true, autoDismissAfter: 8
-            ))
-            return
-        }
-        config.sourcePath = resolved.path
-        config.vault = source.vaultName
-        config.noteFile = noteFileRelativeToVault(resolved.path, vaultPath: resolved.vaultPath)
+        // Still nothing (layout not saved yet, or no note open): let the user
+        // pick inside their vault instead — zero permissions either way.
+        fallBackToVaultPanel()
+    }
+
+    private func applyObsidianSource(_ note: ObsidianSupport.ActiveNote, route: String) {
+        config.sourcePath = (note.vaultPath as NSString).appendingPathComponent(note.file)
+        config.vault = note.vaultName
+        config.noteFile = note.file
         config.save()
-        DiagLog.log("obsidian pick → \(resolved.path) vault=\(source.vaultName)")
+        DiagLog.log("obsidian pick → \(config.sourcePath) vault=\(note.vaultName) (\(route))")
         store?.reloadConfiguration()
-        store?.showNotice(TaskStore.Notice(text: "任务源已设为 \(source.noteName)", isError: false, autoDismissAfter: 4))
+        store?.showNotice(TaskStore.Notice(
+            text: "任务源已设为 \((note.file as NSString).lastPathComponent)", isError: false, autoDismissAfter: 4
+        ))
+    }
+
+    private var noVaultNotice: TaskStore.Notice {
+        TaskStore.Notice(
+            text: "未检测到 Obsidian 笔记库，请先在 Obsidian 中打开一个笔记库，或改用「选择任务笔记…」",
+            isError: true, autoDismissAfter: 8
+        )
     }
 
     /// Permission-free fallback: open a picker inside the user's vault.
     private func fallBackToVaultPanel() {
         guard let vault = ObsidianSupport.preferredVault() else {
-            store?.showNotice(TaskStore.Notice(
-                text: "需要授权：系统设置 → 隐私与安全性 → 自动化，允许 GlassIsland 控制 Obsidian（或改用「选择任务笔记…」）",
-                isError: true, autoDismissAfter: 12
-            ))
+            store?.showNotice(noVaultNotice)
             return
         }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.directoryURL = URL(fileURLWithPath: vault.path)
-        panel.message = "未授权自动化：已定位到笔记库「\(vault.name)」，请直接选择目标笔记"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        panel.message = "请在笔记库「\(vault.name)」中选择要显示待办的笔记"
+        guard panel.runModal() == .OK, let url = panel.url else {
+            DiagLog.log("vault panel pick cancelled")
+            return
+        }
         config.sourcePath = url.path
         config.vault = vault.name
         config.noteFile = noteFileRelativeToVault(url.path, vaultPath: vault.path)
@@ -241,21 +243,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         panel.message = "选择一个文件夹，GlassIsland 将监控其中全部 Markdown 笔记的待办"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runModal() == .OK, let url = panel.url else {
+            DiagLog.log("folder pick cancelled")
+            return
+        }
         config.sourcePath = url.path
-        if config.vault.isEmpty {
+        // Wikilinks and "open in Obsidian" only work with a vault Obsidian
+        // knows: the registered vault containing the folder, else the folder
+        // itself — never whatever vault the previous source happened to use.
+        if let vault = ObsidianSupport.vault(containing: url.path, vaults: ObsidianSupport.vaultPaths()) {
+            config.vault = vault.name
+        } else {
             config.vault = url.lastPathComponent
         }
         config.noteFile = url.lastPathComponent
         config.save()
-        DiagLog.log("folder pick → \(url.path)")
+        DiagLog.log("folder pick → \(url.path) vault=\(config.vault)")
         store?.reloadConfiguration()
         store?.showNotice(TaskStore.Notice(text: "已监控文件夹 \(url.lastPathComponent)", isError: false, autoDismissAfter: 4))
     }
 
     private func noteFileRelativeToVault(_ path: String, vaultPath: String) -> String {
-        guard path.hasPrefix(vaultPath + "/") else { return (path as NSString).lastPathComponent }
-        return String(path.dropFirst(vaultPath.count + 1))
+        let note = (path as NSString).standardizingPath
+        let root = (vaultPath as NSString).standardizingPath
+        guard note.hasPrefix(root + "/") else { return (note as NSString).lastPathComponent }
+        return String(note.dropFirst(root.count + 1))
     }
 
     @objc private func menuRefresh(_ sender: NSMenuItem) { store?.refresh() }
@@ -266,7 +278,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuFloatingMode(_ sender: NSMenuItem) {
         if model?.mode != .floating { switchMode() }
     }
-    @objc private func menuTogglePin(_ sender: NSMenuItem) { model?.togglePin() }
     @objc private func menuToggleOnTop(_ sender: NSMenuItem) { toggleOnTop() }
     @objc private func menuPickNote(_ sender: NSMenuItem) { promptForNote(firstRun: false) }
 
@@ -295,13 +306,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.init(filenameExtension: "md") ?? .text, .init(filenameExtension: "markdown") ?? .text, .plainText]
         panel.message = "选择一篇包含 - [ ] 待办的 Markdown 笔记（只用这一篇，不会改动其他笔记）"
+        // Start inside the user's own vault when there is one.
+        if let vault = ObsidianSupport.preferredVault() {
+            panel.directoryURL = URL(fileURLWithPath: vault.path)
+        }
         guard panel.runModal() == .OK, let url = panel.url else {
+            DiagLog.log("note pick cancelled")
             return
         }
         configureNote(url: url)
     }
 
     private func configureNote(url: URL) {
+        // Inside a registered vault nothing needs asking: the vault and the
+        // note's path relative to it are known. The dialog is only for
+        // standalone notes outside every vault.
+        if let vault = ObsidianSupport.vault(containing: url.path, vaults: ObsidianSupport.vaultPaths()) {
+            config.sourcePath = url.path
+            config.vault = vault.name
+            config.noteFile = noteFileRelativeToVault(url.path, vaultPath: vault.path)
+            config.save()
+            DiagLog.log("note pick → \(url.path) vault=\(vault.name) (registry)")
+            store?.reloadConfiguration()
+            store?.showNotice(TaskStore.Notice(text: "任务源已设为 \(url.lastPathComponent)", isError: false, autoDismissAfter: 4))
+            return
+        }
         let alert = NSAlert()
         alert.messageText = "配置任务笔记"
         alert.informativeText = "笔记：\(url.path)\n\n笔记库名（vault）用于生成 Obsidian 跳转链接；笔记路径是相对笔记库的路径。"
@@ -326,14 +355,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stack.widthAnchor.constraint(equalToConstant: 300).isActive = true
         alert.accessoryView = stack
 
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            DiagLog.log("note pick → \(url.path) dialog cancelled")
+            return
+        }
         config.sourcePath = url.path
         config.vault = vaultField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         config.noteFile = noteField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if config.noteFile.isEmpty { config.noteFile = url.lastPathComponent }
         if config.vault.isEmpty { config.vault = url.deletingLastPathComponent().lastPathComponent }
         config.save()
+        DiagLog.log("note pick → \(url.path) vault=\(config.vault) (manual)")
         store?.reloadConfiguration()
+        store?.showNotice(TaskStore.Notice(text: "任务源已设为 \(url.lastPathComponent)", isError: false, autoDismissAfter: 4))
     }
 
     private func presentFatal(message: String) {

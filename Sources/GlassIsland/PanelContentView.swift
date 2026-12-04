@@ -15,9 +15,14 @@ private enum Ink {
     static let undoBackground = NSColor(red: 0.314, green: 0.541, blue: 0.710, alpha: 0.10)
 }
 
+/// Views with a click action of their own. Every other spot on the panel —
+/// blank areas, labels, task rows, the scroll view — is the click-to-pin
+/// surface; see PanelContentView.hitTest.
+private protocol PanelControl: AnyObject {}
+
 // MARK: - Hoverable icon button
 
-final class IconButtonView: NSView {
+final class IconButtonView: NSView, PanelControl {
     var action: () -> Void = {}
     private let imageView = NSImageView()
     private var hovering = false {
@@ -36,6 +41,17 @@ final class IconButtonView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("unsupported") }
+
+    // The island is revealed by hover, so the window is normally not key when
+    // the user first clicks: without this that click only focused the panel
+    // and every control needed a second click (diag.log showed 7 of them).
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    // The image is decoration; the click belongs to the button itself.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let superview else { return nil }
+        return bounds.contains(convert(point, from: superview)) ? self : nil
+    }
 
     private func updateLook() {
         layer?.backgroundColor = hovering ? Ink.control.cgColor : NSColor.clear.cgColor
@@ -64,7 +80,7 @@ final class IconButtonView: NSView {
 
 // MARK: - Clickable text (undo)
 
-final class ClickableLabel: NSTextField {
+final class ClickableLabel: NSTextField, PanelControl {
     var onTap: () -> Void = {}
     override func mouseDown(with event: NSEvent) {
         DiagLog.log("label \(stringValue)")
@@ -74,7 +90,7 @@ final class ClickableLabel: NSTextField {
 
 // MARK: - Option row
 
-final class OptionRowView: NSView {
+final class OptionRowView: NSView, PanelControl {
     var action: () -> Void = {}
     private let iconView = NSImageView()
     private let label = NSTextField(labelWithString: "")
@@ -105,6 +121,15 @@ final class OptionRowView: NSView {
         label.frame.origin = NSPoint(x: 30, y: (bounds.height - label.frame.height) / 2)
     }
 
+    // Click-through for a panel that is usually not key (see IconButtonView);
+    // the whole row answers, not just its text label.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let superview else { return nil }
+        return bounds.contains(convert(point, from: superview)) ? self : nil
+    }
+
     override func mouseDown(with event: NSEvent) {
         DiagLog.log("option \(label.stringValue)")
         DispatchQueue.main.async { self.action() }
@@ -122,7 +147,7 @@ final class OptionRowView: NSView {
 
 // MARK: - Task circle
 
-final class CircleCheckView: NSView {
+final class CircleCheckView: NSView, PanelControl {
     var action: () -> Void = {}
     var onHover: ((Bool) -> Void)?
     var hovering = false { didSet { needsDisplay = true } }
@@ -137,6 +162,8 @@ final class CircleCheckView: NSView {
         path.lineWidth = 1.4
         path.stroke()
     }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
         DiagLog.log("circle click")
@@ -154,6 +181,33 @@ final class CircleCheckView: NSView {
 }
 
 // MARK: - Task row
+
+/// Text view whose links open on the first click: the panel is rarely the
+/// key window when the user reaches it (see IconButtonView). A click that is
+/// not on a link is the panel body, so it travels up the responder chain to
+/// the click-to-pin handler instead of starting a text selection.
+final class LinkTextView: NSTextView, PanelControl {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        if link(at: convert(event.locationInWindow, from: nil)) != nil {
+            super.mouseDown(with: event)
+        } else {
+            nextResponder?.mouseDown(with: event)
+        }
+    }
+
+    /// The link attribute under `point` (text-view coordinates), or nil.
+    func link(at point: NSPoint) -> Any? {
+        guard let layout = layoutManager, let container = textContainer, let storage = textStorage,
+              layout.numberOfGlyphs > 0 else { return nil }
+        let glyph = layout.glyphIndex(for: point, in: container, fractionOfDistanceThroughGlyph: nil)
+        // glyphIndex(for:) snaps to the nearest glyph; only a point inside the
+        // line's used rect is actually on the text.
+        guard layout.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil).contains(point) else { return nil }
+        return storage.attribute(.link, at: layout.characterIndexForGlyph(at: glyph), effectiveRange: nil)
+    }
+}
 
 final class TaskRowView: NSView, NSTextViewDelegate {
     let task: TaskItem
@@ -192,7 +246,7 @@ final class TaskRowView: NSView, NSTextViewDelegate {
         let styled = NSMutableAttributedString(attributedString: text)
         styled.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: styled.length))
 
-        textView = NSTextView(frame: NSRect(x: 0, y: 0, width: textWidth, height: textHeight))
+        textView = LinkTextView(frame: NSRect(x: 0, y: 0, width: textWidth, height: textHeight))
         textView.textStorage?.setAttributedString(styled)
         textView.isEditable = false
         textView.isSelectable = true
@@ -289,10 +343,16 @@ final class PanelContentView: NSView {
 
     private let titleLabel = NSTextField(labelWithString: "Inbox")
     private let countLabel = NSTextField(labelWithString: "0")
+    /// Status only, not a control: shown while pinned so that the click which
+    /// pins has a visible result. Clicks on it are the title zone's.
+    private let pinBadge = NSImageView()
     private let openButton = IconButtonView(systemName: "arrow.up.forward.app", help: "在 Obsidian 中打开收件箱")
     private let optionsButton = IconButtonView(systemName: "ellipsis", help: "选项")
     private let optionsStack = NSStackView()
     private let scrollView = NSScrollView()
+    /// Scroll document with a top-left origin: a non-flipped document opens
+    /// scrolled to its bottom and jumps back there whenever the rows change.
+    private let listDocument = FlippedContainerView()
     private let listStack = NSStackView()
     private let emptyIcon = NSImageView()
     private let emptyTitle = NSTextField(labelWithString: "都处理好了")
@@ -327,6 +387,10 @@ final class PanelContentView: NSView {
         titleLabel.textColor = Ink.ink
         countLabel.font = .systemFont(ofSize: 14)
         countLabel.textColor = Ink.muted
+        pinBadge.image = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: "已固定")
+        pinBadge.contentTintColor = Ink.blue
+        pinBadge.imageScaling = .scaleProportionallyUpOrDown
+        pinBadge.isHidden = true
         statusLabel.font = {
             let base = NSFont(name: "Georgia", size: 12) ?? NSFont.systemFont(ofSize: 12, weight: .medium)
             return NSFontManager.shared.convert(base, toHaveTrait: .italicFontMask)
@@ -374,7 +438,8 @@ final class PanelContentView: NSView {
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.scrollerStyle = .overlay
-        scrollView.documentView = listStack
+        scrollView.documentView = listDocument
+        listDocument.addSubview(listStack)
         listStack.orientation = .vertical
         listStack.spacing = 0
         listStack.edgeInsets = NSEdgeInsets(top: 0, left: 12, bottom: 6, right: 12)
@@ -382,6 +447,7 @@ final class PanelContentView: NSView {
 
         addSubview(titleLabel)
         addSubview(countLabel)
+        addSubview(pinBadge)
         addSubview(openButton)
         addSubview(optionsButton)
         addSubview(optionsStack)
@@ -399,6 +465,7 @@ final class PanelContentView: NSView {
     }
 
     private func observe() {
+        model.$pinned.sink { [weak self] pinned in self?.pinBadge.isHidden = !pinned }.store(in: &cancellables)
         store.$tasks.receive(on: RunLoop.main).sink { [weak self] _ in self?.rebuildAll() }.store(in: &cancellables)
         model.$showOptions.receive(on: RunLoop.main).sink { [weak self] _ in self?.rebuildAll() }.store(in: &cancellables)
         model.$pickingFromObsidian.receive(on: RunLoop.main).sink { [weak self] _ in self?.rebuildOptions() }.store(in: &cancellables)
@@ -412,12 +479,16 @@ final class PanelContentView: NSView {
     // MARK: Build
 
     private func rebuildAll() {
+        // Emptying the rows shrinks the scroll document and the scroll view
+        // drops the reader's place; remember it from the top of the list.
+        let scrollOffset = scrollView.contentView.bounds.minY
         countLabel.stringValue = "\(store.tasks.count)"
         rebuildOptions()
         rebuildList()
         rebuildFooter()
         needsLayout = true
         layoutSubtreeIfNeeded()
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: scrollOffset))
         onHeightChanged?(fittingHeight())
     }
 
@@ -534,6 +605,7 @@ final class PanelContentView: NSView {
         titleLabel.frame.origin = NSPoint(x: 22, y: 16)
         countLabel.sizeToFit()
         countLabel.frame.origin = NSPoint(x: titleLabel.frame.maxX + 8, y: 30)
+        pinBadge.frame = NSRect(x: countLabel.frame.maxX + 7, y: 32, width: 14, height: 14)
         openButton.frame = NSRect(x: width - 18 - 32 - 8 - 32, y: 16, width: 32, height: 32)
         optionsButton.frame = NSRect(x: width - 18 - 32, y: 16, width: 32, height: 32)
 
@@ -578,7 +650,8 @@ final class PanelContentView: NSView {
             let listContentHeight = listStack.fittingSize.height
             let visibleListHeight = min(listContentHeight, 460)
             scrollView.frame = NSRect(x: 0, y: y, width: width, height: visibleListHeight)
-            listStack.frame = NSRect(x: 0, y: 0, width: width - 24, height: listContentHeight)
+            listDocument.frame = NSRect(x: 0, y: 0, width: width - 24, height: listContentHeight)
+            listStack.frame = listDocument.bounds
             y += visibleListHeight
         }
 
@@ -587,8 +660,16 @@ final class PanelContentView: NSView {
         undoButton.isHidden = store.undoTask == nil || !noticeVisible
         var footerY = y
         if noticeVisible {
-            noticeLabel.sizeToFit()
-            noticeLabel.frame = NSRect(x: 22, y: footerY + 6, width: width - 110, height: max(18, noticeLabel.frame.height))
+            // A wrapping cell only reports its real (two-line) height for a
+            // given width; sizeToFit() alone kept the single-line height and
+            // clipped everything past the first line.
+            let noticeWidth = width - 110
+            let measured = noticeLabel.cell?.cellSize(
+                forBounds: NSRect(x: 0, y: 0, width: noticeWidth, height: 10_000)
+            )
+            noticeLabel.frame = NSRect(
+                x: 22, y: footerY + 6, width: noticeWidth, height: max(18, measured?.height ?? 0)
+            )
             undoButton.sizeToFit()
             undoButton.frame = NSRect(x: width - 16 - 52, y: footerY + 4, width: 52, height: 24)
             footerY += max(30, noticeLabel.frame.height + 10)
@@ -623,6 +704,30 @@ final class PanelContentView: NSView {
 
     override func mouseEntered(with event: NSEvent) { onHover?(true) }
     override func mouseExited(with event: NSEvent) { onHover?(false) }
+
+    // Click-to-pin (user's rule, 2026-12-03): the whole panel toggles — first
+    // click pins, the next one hides — except the controls, which keep their
+    // own clicks. Routing every other spot here means the click is always
+    // consumed by the panel; nothing on it falls through unhandled.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let superview, bounds.contains(convert(point, from: superview)) else { return nil }
+        let hit = super.hitTest(point)
+        return hit is PanelControl ? hit : self
+    }
+
+    // The island is revealed by hover, so the window is normally not key for
+    // the first click (see IconButtonView).
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { model.mode == .island }
+
+    override func mouseDown(with event: NSEvent) {
+        guard model.mode == .island else {
+            // Floating window: unchanged, still movable by its background.
+            super.mouseDown(with: event)
+            return
+        }
+        DiagLog.log("panel click (body) pinned=\(model.pinned) expanded=\(model.expanded) visible=\(model.visible)")
+        DispatchQueue.main.async { self.model.panelClicked() }
+    }
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { // Esc

@@ -35,6 +35,10 @@ final class IslandModel: ObservableObject {
 
     var onMenuAction: (MenuAction) -> Void = { _ in }
 
+    /// How long the capsule waits for the cursor after it leaves the top-edge
+    /// strip (see hotspotExited). Tests shorten it.
+    static var stripExitGrace: TimeInterval = 1.5
+
     private var hideWork: DispatchWorkItem?
 
     init(mode: IslandMode) {
@@ -51,6 +55,15 @@ final class IslandModel: ObservableObject {
         hideWork?.cancel()
         hideWork = nil
         visible = true
+    }
+
+    /// Mouse left the strip without the island having expanded (or being
+    /// pinned). Pushing on into the notch instead of touching the capsule used
+    /// to leave the capsule at the top edge until the next hover; it now goes
+    /// away once the cursor has had a moment to come back down onto it.
+    func hotspotExited() {
+        guard mode == .island, !expanded, !pinned else { return }
+        scheduleHide(after: Self.stripExitGrace)
     }
 
     func setHovering(_ hovering: Bool) {
@@ -80,10 +93,11 @@ final class IslandModel: ObservableObject {
         showOptions = true
     }
 
-    /// Click on the toggle zone (capsule body / panel title area, an AppKit
-    /// view — not a SwiftUI gesture): first click pins and expands, the next
-    /// click hides everything. Floating mode ignores it.
-    func toggleZoneClicked() {
+    /// Click on the panel — anywhere except its controls (see
+    /// PanelContentView.hitTest), the collapsed capsule included: the first
+    /// click pins and expands it, the next click hides everything. Floating
+    /// mode ignores it.
+    func panelClicked() {
         guard mode == .island else { return }
         hideWork?.cancel()
         hideWork = nil
@@ -94,18 +108,6 @@ final class IslandModel: ObservableObject {
             visible = true
             expanded = true
             showOptions = false
-        }
-    }
-
-    func togglePin() {
-        pinned.toggle()
-        if pinned {
-            visible = true
-            expanded = true
-            hideWork?.cancel()
-            hideWork = nil
-        } else if mode == .island {
-            scheduleHide(after: 0.32)
         }
     }
 

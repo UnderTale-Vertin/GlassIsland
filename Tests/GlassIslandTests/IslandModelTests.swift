@@ -17,7 +17,7 @@ final class IslandModelTests: XCTestCase {
     func testClickPinsExpandsAndSurvivesHoverOut() {
         let model = IslandModel(mode: .island)
         model.hotspotEntered()
-        model.toggleZoneClicked()
+        model.panelClicked()
         XCTAssertTrue(model.pinned)
         XCTAssertTrue(model.visible)
         XCTAssertTrue(model.expanded)
@@ -38,8 +38,8 @@ final class IslandModelTests: XCTestCase {
         let model = IslandModel(mode: .island)
         model.hotspotEntered()
         model.setHovering(true)
-        model.toggleZoneClicked()
-        model.toggleZoneClicked()
+        model.panelClicked()
+        model.panelClicked()
         XCTAssertFalse(model.pinned)
         XCTAssertFalse(model.visible)
         XCTAssertFalse(model.expanded)
@@ -58,11 +58,35 @@ final class IslandModelTests: XCTestCase {
         XCTAssertFalse(model.expanded)
     }
 
-    func testToggleZoneIgnoredInFloatingMode() {
+    /// Pushing on into the notch instead of touching the capsule used to leave
+    /// the capsule at the top edge until the next hover (seen live: the capsule
+    /// stayed for minutes with the cursor elsewhere).
+    func testLeavingTheStripHidesAnUntouchedCapsule() {
+        let grace = IslandModel.stripExitGrace
+        IslandModel.stripExitGrace = 0.05
+        defer { IslandModel.stripExitGrace = grace }
+        let model = IslandModel(mode: .island)
+        model.hotspotEntered()
+        model.hotspotExited()
+        var deadline = Date().addingTimeInterval(1.0)
+        while deadline > Date() && model.visible {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        XCTAssertFalse(model.visible, "离开感应条却没碰到胶囊，胶囊应收起")
+
+        // Once the cursor came down onto the capsule the exit is harmless.
+        model.hotspotEntered()
+        model.setHovering(true)
+        model.hotspotExited()
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.3))
+        XCTAssertTrue(model.visible && model.expanded, "已展开时离开感应条不应收起")
+    }
+
+    func testPanelClickIgnoredInFloatingMode() {
         let model = IslandModel(mode: .floating)
         XCTAssertTrue(model.visible && model.expanded)
-        // Clicking the zone in floating mode must not hide the window.
-        model.toggleZoneClicked()
+        // Clicking the panel in floating mode must not hide the window.
+        model.panelClicked()
         XCTAssertTrue(model.visible)
         XCTAssertTrue(model.expanded)
     }

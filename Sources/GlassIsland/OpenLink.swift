@@ -50,6 +50,17 @@ enum OpenLink {
         "obsidian://open?vault=\(urlEncode(vault))&file=\(urlEncode(noteFile))"
     }
 
+    /// Opens a vault itself. Folder sources have no single note to open, and
+    /// `open?vault=X&file=<folder>` would make Obsidian create a stray note.
+    static func openVault(vault: String) throws {
+        guard let url = URL(string: vaultURL(vault: vault)) else { throw OpenLinkError.invalidURL }
+        NSWorkspace.shared.open(url)
+    }
+
+    static func vaultURL(vault: String) -> String {
+        "obsidian://open?vault=\(urlEncode(vault))"
+    }
+
     private static func urlEncode(_ value: String) -> String {
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-_.~")

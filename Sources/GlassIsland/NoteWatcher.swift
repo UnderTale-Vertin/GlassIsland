@@ -5,11 +5,21 @@ import Foundation
 /// watches the containing directory (rename/create events), recreates the
 /// file watch, and runs a 2s stat poll as a final fallback. All reads happen
 /// by path, never through a stale descriptor.
+/// Folder sources watch the folder tree: directory events carry no file name
+/// and nested edits never touch the top folder, so the poll compares a
+/// per-note size/mtime stamp instead of the folder's own attributes.
 final class NoteWatcher {
     var onChange: () -> Void = {}
 
+    private struct FileStamp: Equatable {
+        let size: Int
+        let mtime: Date
+    }
+
     private let queue: DispatchQueue
     private var path: String = ""
+    private var isFolder = false
+    private var folderStamps: [String: FileStamp]?
     private var dirFD: Int32 = -1
     private var fileFD: Int32 = -1
     private var dirSource: DispatchSourceFileSystemObject?
@@ -44,6 +54,8 @@ final class NoteWatcher {
     private func startLocked(path: String) {
         stopLocked()
         self.path = path
+        var isDir: ObjCBool = false
+        isFolder = FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
         watchDirectoryLocked()
         watchFileLocked()
 
@@ -61,6 +73,8 @@ final class NoteWatcher {
         pollTimer?.cancel(); pollTimer = nil
         debounce?.cancel(); debounce = nil
         lastStat = nil
+        folderStamps = nil
+        isFolder = false
         path = ""
     }
 
@@ -75,7 +89,7 @@ final class NoteWatcher {
             guard let self else { return }
             // An atomic save replaced the note: re-arm the file watch.
             self.watchFileLocked()
-            self.scheduleChangeLocked()
+            self.changeOrPollLocked()
         }
         source.setCancelHandler { close(fd) }
         source.resume()
@@ -103,19 +117,61 @@ final class NoteWatcher {
             if mask.contains(.delete) || mask.contains(.rename) || mask.contains(.revoke) {
                 self.watchFileLocked()
             }
-            self.scheduleChangeLocked()
+            self.changeOrPollLocked()
         }
         source.setCancelHandler { close(fd) }
         source.resume()
         fileSource = source
     }
 
+    /// A single note reloads on any event of its own. A folder only reloads
+    /// when one of its notes changed: `.obsidian` saves (atomic, so the
+    /// folder's events fire constantly) and attachments must not cause one.
+    private func changeOrPollLocked() {
+        if isFolder { pollLocked() } else { scheduleChangeLocked() }
+    }
+
     private func pollLocked() {
+        if isFolder {
+            guard let stamps = folderStampsLocked() else { return }
+            if stamps != folderStamps {
+                folderStamps = stamps
+                scheduleChangeLocked()
+            }
+            return
+        }
         guard let stat = statLocked() else { return }
         if stat.size != lastStat?.size || stat.mtime != lastStat?.mtime {
             recordStatLocked()
             scheduleChangeLocked()
         }
+    }
+
+    /// path → size/mtime of every Markdown note below the folder, walking it
+    /// exactly like TaskStore.loadTasks (hidden folders skipped).
+    private func folderStampsLocked() -> [String: FileStamp]? {
+        guard let enumerator = FileManager.default.enumerator(
+            at: URL(fileURLWithPath: path),
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+        var stamps: [String: FileStamp] = [:]
+        for case let url as URL in enumerator {
+            if url.lastPathComponent.hasPrefix(".") {
+                enumerator.skipDescendants()
+                continue
+            }
+            let ext = url.pathExtension.lowercased()
+            guard ext == "md" || ext == "markdown",
+                  let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else {
+                continue
+            }
+            stamps[url.path] = FileStamp(
+                size: values.fileSize ?? 0,
+                mtime: values.contentModificationDate ?? .distantPast
+            )
+        }
+        return stamps
     }
 
     private func statLocked() -> (size: Int, mtime: Date)? {
@@ -127,7 +183,11 @@ final class NoteWatcher {
     }
 
     private func recordStatLocked() {
-        lastStat = statLocked()
+        if isFolder {
+            folderStamps = folderStampsLocked()
+        } else {
+            lastStat = statLocked()
+        }
     }
 
     private func scheduleChangeLocked() {
